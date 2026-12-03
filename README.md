@@ -77,9 +77,11 @@ OIDC_CLIENT_SECRET=…
 OIDC_REQUIRED_GROUP=reports        # optional: only people in this group get in
 ```
 
-Sign-in is the authorization code flow with PKCE (S256), `state` bound to the browser by a short-lived signed cookie, and `nonce`. The ID token comes straight from the token endpoint over verified TLS with the client secret, and its issuer, audience, expiry and nonce are checked (OpenID Connect Core 3.1.3.7). The session cookie is signed with a key derived from the client secret and lasts `SESSION_HOURS` (default 12); it carries the person's name and level and nothing else. `REPORTS_PASSWORD` is not used in this mode.
+Sign-in is the authorization code flow with PKCE (S256), `state` bound to the browser by a short-lived signed cookie, and `nonce`. The ID token comes straight from the token endpoint over verified TLS with the client secret, and its issuer, audience, expiry and nonce are checked (OpenID Connect Core 3.1.3.7). The session cookie is signed with a key derived from the client secret and lasts `SESSION_HOURS` (default 12); it carries the person's name, level and Authentik id and nothing else. `REPORTS_PASSWORD` is not used in this mode.
 
 Groups come from the ID token's `groups` claim (Authentik sends it with the `profile` scope; elsewhere add a groups claim). Sign-out ends the session here; the provider's session is the provider's.
+
+**With Authentik, people follow it too.** Set `AUTHENTIK_URL` and `AUTHENTIK_TOKEN` (a token that may view users and groups, the same one [agents' owners](#two-levels) use) and each signed-in person is looked up again, at most a minute old: someone deactivated or taken out of `OIDC_REQUIRED_GROUP` is out within a minute, and a level given or taken away applies without signing in again. If Authentik cannot be asked, the session stands as it was signed. Without these, the groups at sign-in hold until the session ends.
 
 ## Two levels
 
@@ -89,7 +91,7 @@ RESTRICTED_LABEL=Management        # the badge, and how agents are told about it
 RESTRICTED_KEYS=finance-bot        # agent keys that may see and publish them
 ```
 
-A report published with `restricted: true` is shown with the badge to people in `RESTRICTED_GROUP` and to agents in `RESTRICTED_KEYS`. For everyone else it does not exist: not in the list, not by its address, not to agents (its slug is just "taken"). Only someone who has the level can mark a report restricted or lift it (`update_report_details`). With the password the one shared reader sees everything.
+A report published with `restricted: true` is shown with the badge to people in `RESTRICTED_GROUP` and to agents in `RESTRICTED_KEYS`. For everyone else it does not exist: not in the list, not by its address, not to agents (its slug is just "taken"). Only someone who has the level can mark a report restricted or lift it: an agent with `update_report_details`, a person with the button in the report's details (ⓘ). What a person marks restricted stays restricted: agents' new versions keep it and `update_report_details` refuses to lift it, until someone with the level lifts it or hands it back (×). A report a person made visible to everyone is not locked, so an agent can still restrict it before putting something confidential in. With the password the one shared reader sees everything.
 
 **An agent that works for one person** gets that person's level, looked up in Authentik (at most a minute old):
 

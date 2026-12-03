@@ -89,7 +89,7 @@ class SingleSignOn(unittest.TestCase):
                "RESTRICTED_LABEL": "Management",
                "MCP_KEYS": f"boss:{BOSS_KEY},staff:{STAFF_KEY},site:{SITE_KEY},plain:{PLAIN_KEY},gone:{GONE_KEY}",
                "RESTRICTED_KEYS": "site", "AGENT_OWNERS": "boss=ana,staff=bo,gone=di",
-               "AUTHENTIK_URL": IdP.issuer, "AUTHENTIK_TOKEN": "ak-token",
+               "AUTHENTIK_URL": IdP.issuer, "AUTHENTIK_TOKEN": "ak-token", "AUTHENTIK_CACHE_SECONDS": "0",
                "PYTHONDONTWRITEBYTECODE": "1", "UPDATE_CHECK": "off", "REPORTS_PASSWORD": ""}
         cls.proc = subprocess.Popen([sys.executable, "server.py"], cwd=APP, env=env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
@@ -143,7 +143,7 @@ class SingleSignOn(unittest.TestCase):
     def give_code(self, q, user, **override):
         name, _, groups = PEOPLE[user]
         claims = {"iss": IdP.issuer, "aud": CLIENT, "exp": time.time() + 300, "nonce": q["nonce"], "sub": "uuid-" + user,
-                  "name": name, "email": f"{user}@example.com", "groups": groups, **override}
+                  "preferred_username": user, "name": name, "email": f"{user}@example.com", "groups": groups, **override}
         code = os.urandom(8).hex()
         IdP.codes[code] = {"claims": claims, "challenge": q["code_challenge"], "redirect_uri": q["redirect_uri"]}
         return code
@@ -281,6 +281,50 @@ class SingleSignOn(unittest.TestCase):
         r = self.tool(GONE_KEY, "list_reports")
         self.assertTrue(r["isError"])
         self.assertIn("no access", r["content"][0]["text"])
+
+    def test_09_people_follow_authentik(self):
+        _, bo = self.sign_in("bo")
+        self.assertNotIn("board-pack", self.slugs(bo))
+        try:
+            PEOPLE["bo"] = ("Bo Ek", True, ["reports", "reports-mgmt"])    # given the level: no new sign-in needed
+            self.assertTrue(self.slugs(bo)["board-pack"])
+            PEOPLE["bo"] = ("Bo Ek", True, ["reports"])                    # and taken away again
+            self.assertNotIn("board-pack", self.slugs(bo))
+            PEOPLE["bo"] = ("Bo Ek", False, ["reports"])                   # switched off: out at once
+            self.assertEqual(self.req("/api/reports", cookie=bo)[0], 303)
+            PEOPLE["bo"] = ("Bo Ek", True, [])                             # out of the group: out
+            self.assertEqual(self.req("/api/reports", cookie=bo)[0], 303)
+        finally:
+            PEOPLE["bo"] = ("Bo Ek", True, ["reports"])
+        self.assertEqual(self.req("/api/reports", cookie=bo)[0], 200)
+
+    def test_10_management_sets_the_level_in_the_browser(self):
+        ajax = {"Content-Type": "application/json", "X-Requested-With": "agentreports"}
+        _, boss = self.sign_in("ana")
+        _, staff = self.sign_in("bo")
+        self.tool(SITE_KEY, "publish_report", slug="plan", title="Plan", content="# Plan\n\nSoon.", format="markdown")
+        self.assertIn(b'data-action="restricted"', self.req("/r/plan/info", cookie=boss)[2])
+        self.assertNotIn(b'data-action="restricted"', self.req("/r/plan/info", cookie=staff)[2])
+        set_level = lambda cookie, on: self.req("/api/reports/plan/restricted", json.dumps({"restricted": on}).encode(),
+                                                cookie=cookie, headers=ajax)
+        self.assertEqual(set_level(staff, True)[0], 403)
+        self.assertEqual(self.req("/api/reports/plan/restricted", b'{"restricted": "yes"}', cookie=boss, headers=ajax)[0], 400)
+        code, _, out = set_level(boss, True)
+        self.assertEqual(code, 200, out)
+        self.assertNotIn("plan", self.slugs(staff))
+        self.assertIn(b'data-on="false"', self.req("/r/plan/info", cookie=boss)[2])
+        # Set by a person: an agent, even one with the level, cannot make it public again.
+        self.assertTrue(self.tool(BOSS_KEY, "update_report_details", slug="plan", restricted=False)["isError"])
+        r = self.tool(BOSS_KEY, "publish_report", slug="plan", title="Plan", content="# Plan\n\nNow.", format="markdown",
+                      restricted=False)
+        self.assertTrue(r["restricted"])
+        self.assertNotIn("plan", self.slugs(staff))
+        # Made public by a person: not locked, so an agent can still restrict it.
+        self.assertEqual(set_level(boss, False)[0], 200)
+        self.assertIn("plan", self.slugs(staff))
+        self.assertTrue(self.tool(BOSS_KEY, "update_report_details", slug="plan", restricted=True)["restricted"])
+        with open(os.path.join(self.tmp.name, "data", "reports", "plan", "meta.json")) as f:
+            self.assertNotIn("restricted", json.load(f).get("locked", {}))
 
     def test_08_sign_out(self):
         _, cookie = self.sign_in("bo")

@@ -100,8 +100,11 @@
         if (action === "unlock" && !confirm(W.unlock_confirm)) return;
         if (action === "archive" && !confirm(W.archive_confirm)) return;
         if (action === "restore" && !confirm(W.restore_confirm)) return;
+        const on = b.dataset.on === "true";
+        if (action === "restricted" && !confirm(on ? W.restrict_confirm : W.unrestrict_confirm)) return;
         b.disabled = true;
-        await act(slug, action, version ? { version: +version } : b.dataset.field ? { fields: [b.dataset.field] } : null);
+        await act(slug, action, action === "restricted" ? { restricted: on }
+          : version ? { version: +version } : b.dataset.field ? { fields: [b.dataset.field] } : null);
         location.reload();
       } catch { b.disabled = false; toast(W.error); }
     });

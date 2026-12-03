@@ -44,6 +44,10 @@ the groups claim) and by the agents allowed to; for everyone else they do not ex
   AGENT_OWNERS          name=owner pairs: an agent that works for one person gets that person's level,
                         and may publish only while the person may sign in; needs AUTHENTIK_URL and
                         AUTHENTIK_TOKEN (view users and groups) to look the owner up, at most a minute old
+  With AUTH=oidc, AUTHENTIK_URL and AUTHENTIK_TOKEN also make people follow Authentik: someone switched off
+  or taken out of the group is out within a minute, and a new level applies without signing in again.
+  People with the restricted level can mark a report restricted, or not, in its details view; agents
+  then keep that (a person's "restricted" is locked, see store.LOCKABLE) until someone unlocks it.
 
 Routes: / | /<slug>.html | /r/<slug> | /r/<slug>/v/<n> | /api/reports... | POST /mcp | /login | /auth/callback | /health
 """
@@ -71,6 +75,8 @@ import brandstore
 import checks
 import mdreport
 from store import FORMATS, LOCKABLE, RESERVED, SLUG, Conflict, Store, slugify
+
+TEXT_FIELDS = ("title", "description", "category")  # what the details form in the browser edits
 
 VERSION = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION")).read().strip()
 UI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui")
@@ -104,6 +110,7 @@ AGENT_OWNERS = {k.strip(): v.strip() for k, _, v in
                 (p.partition("=") for p in os.environ.get("AGENT_OWNERS", "").split(",")) if k.strip() and v.strip()}
 AUTHENTIK_URL = os.environ.get("AUTHENTIK_URL", "").strip().rstrip("/")
 AUTHENTIK_TOKEN = os.environ.get("AUTHENTIK_TOKEN", "")
+AUTHENTIK_CACHE_SECONDS = float(os.environ.get("AUTHENTIK_CACHE_SECONDS", "") or 60)  # tests set 0
 SESSION_DAYS = 30
 SESSION_SECONDS = int(float(os.environ.get("SESSION_HOURS", "") or (12 if AUTH == "oidc" else SESSION_DAYS * 24)) * 3600)
 LOCKOUT_FAILS, LOCKOUT_SECONDS = 10, 900
@@ -137,6 +144,9 @@ WORDS = {
            "save": "Save", "cancel": "Cancel", "unlock": "Release all",
            "edit_hint": "The link stays the same. Agents keep publishing to this report, and new versions keep what you set here.",
            "locked_note": "Set here, kept in agents' new versions:", "unlock_one": "Let agents set it again", "unlock_confirm": "Let agents change this again?",
+           "restrict": "Only for {label}", "unrestrict": "Show to everyone",
+           "restrict_confirm": "Show this report only to {label}? Everyone else stops seeing it at once.",
+           "unrestrict_confirm": "Show this report to everyone with access to the site?",
            "archived_toast": "Archived", "undo": "Undo", "copy_link": "Copy link", "copied": "Link copied",
            "details": "Versions & details", "open": "Open", "reports": "reports", "report": "report",
            "categories": "categories", "category": "category", "last_updated": "last updated", "by": "by",
@@ -169,6 +179,9 @@ WORDS = {
            "save": "Spara", "cancel": "Avbryt", "unlock": "Släpp alla",
            "edit_hint": "Länken är densamma. Agenterna publicerar vidare till rapporten, och nya versioner behåller det du sätter här.",
            "locked_note": "Satt här, behålls i agenternas nya versioner:", "unlock_one": "Låt agenterna styra det igen", "unlock_confirm": "Låta agenterna ändra detta igen?",
+           "restrict": "Bara för {label}", "unrestrict": "Visa för alla",
+           "restrict_confirm": "Visa rapporten bara för {label}? Alla andra slutar se den direkt.",
+           "unrestrict_confirm": "Visa rapporten för alla som har tillgång till sajten?",
            "archived_toast": "Arkiverad", "undo": "Ångra", "copy_link": "Kopiera länk", "copied": "Länken kopierad",
            "details": "Versioner och detaljer", "open": "Öppna", "reports": "rapporter", "report": "rapport",
            "categories": "kategorier", "category": "kategori", "last_updated": "senast uppdaterad", "by": "av",
@@ -194,6 +207,9 @@ WORDS = {
 }
 T = WORDS[LANG]
 T["restricted"] = RESTRICTED_LABEL
+T["f_restricted"] = RESTRICTED_LABEL
+for _k in ("restrict", "restrict_confirm"):
+    T[_k] = T[_k].replace("{label}", RESTRICTED_LABEL)
 T.update({"en": {"signed_out": "Signed out", "signed_out_text": "You are signed out of the reports.",
                  "sign_in_failed": "Sign-in did not work", "sign_in_failed_text": "Open the reports again to sign in.",
                  "no_access": "No access", "no_access_text": "You do not have access to these reports. Ask your administrator."},
@@ -316,26 +332,51 @@ _owners = {}
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 
 
-def owner_state(who):
-    """{"ok": may publish, "r": restricted level, "name": the owner's name} for an agent in AGENT_OWNERS, from
-    Authentik, at most a minute old. Raises when Authentik cannot be asked: the caller refuses then."""
-    owner = AGENT_OWNERS[who]
-    hit = _owners.get(owner)
-    if hit and time.time() - hit[0] < 60:
+def person_state(ident):
+    """{"ok": may sign in, "r": restricted level, "name"} for an Authentik user (uuid or username), at most a
+    minute old. Raises OSError/ValueError when Authentik cannot be asked."""
+    hit = _owners.get(ident)
+    if hit and time.time() - hit[0] < AUTHENTIK_CACHE_SECONDS:
         return hit[1]
-    field = "uuid" if UUID.match(owner) else "username"
-    try:
-        people = http_json(f"{AUTHENTIK_URL}/api/v3/core/users/?{field}={urllib.parse.quote(owner)}&include_groups=true",
-                           headers={"Authorization": f"Bearer {AUTHENTIK_TOKEN}"}).get("results", [])
-    except (OSError, ValueError) as e:
-        log(f"{who}: owner {owner} could not be looked up: {e}")
-        raise ValueError("Your owner's access cannot be checked right now. Try again in a minute.")
+    field = "uuid" if UUID.match(ident) else "username"
+    people = http_json(f"{AUTHENTIK_URL}/api/v3/core/users/?{field}={urllib.parse.quote(ident)}&include_groups=true",
+                       headers={"Authorization": f"Bearer {AUTHENTIK_TOKEN}"}).get("results", [])
     person = people[0] if len(people) == 1 else {}
     groups = {g.get("name") for g in person.get("groups_obj") or []}
     ok = bool(person.get("is_active")) and (not OIDC_REQUIRED_GROUP or OIDC_REQUIRED_GROUP in groups)
-    state = {"ok": ok, "r": ok and RESTRICTED_GROUP in groups, "name": person.get("name") or owner}
-    _owners[owner] = (time.time(), state)
+    state = {"ok": ok, "r": bool(ok and LEVELS and RESTRICTED_GROUP in groups), "name": person.get("name") or ident}
+    _owners[ident] = (time.time(), state)
     return state
+
+
+def owner_state(who):
+    """person_state for the owner of an agent in AGENT_OWNERS. Raises ValueError when Authentik cannot be
+    asked: the caller refuses then."""
+    owner = AGENT_OWNERS[who]
+    try:
+        return person_state(owner)
+    except (OSError, ValueError) as e:
+        log(f"{who}: owner {owner} could not be looked up: {e}")
+        raise ValueError("Your owner's access cannot be checked right now. Try again in a minute.")
+
+
+def follows_authentik():
+    return AUTH == "oidc" and bool(AUTHENTIK_URL and AUTHENTIK_TOKEN)
+
+
+def live_viewer(viewer):
+    """The session's viewer, with access and level as Authentik has them now (when follows_authentik). None
+    when the person may no longer get in. If Authentik cannot be asked, the session stands as it was signed."""
+    if not viewer or not follows_authentik() or not viewer.get("u"):
+        return viewer
+    try:
+        state = person_state(viewer["u"])
+    except (OSError, ValueError) as e:
+        log(f"{viewer.get('n')}: could not be looked up, keeping the session's level: {e}")
+        return viewer
+    if not state["ok"]:
+        return None
+    return {**viewer, "r": state["r"]}
 
 
 def agent_level(who):
@@ -1206,7 +1247,11 @@ def details(slug, level=True):
         + (f' <button class="link-btn" data-action="unlock" data-slug="{esc(slug)}">{esc(T["unlock"])}</button>' if len(locked) > 1 else "")
         + '</p>')
     cats = sorted({m.get("category") for m in visible(level) if m.get("category")})
-    return page("details.html", title=esc(meta["title"]), slug=esc(slug), description=esc(meta.get("description") or ""),
+    restricted = bool(LEVELS and meta.get("restricted"))
+    level_button = "" if not (LEVELS and level) else (
+        f'<button class="btn ghost" data-action="restricted" data-slug="{esc(slug)}" data-on="{"false" if restricted else "true"}">'
+        f'{esc(T["unrestrict"] if restricted else T["restrict"])}</button>')
+    return page("details.html", level_button=level_button, title=esc(meta["title"]), slug=esc(slug), description=esc(meta.get("description") or ""),
                 category=esc(meta.get("category") or T["uncategorized"]), tags=tags,
                 category_raw=esc(meta.get("category") or ""), locked_note=locked_note,
                 restricted_badge=(f'<span class="badge restricted">{esc(T["restricted"])}</span>'
@@ -1315,9 +1360,9 @@ class Handler(BaseHTTPRequestHandler):
         return c[name].value if name in c else None
 
     def viewer(self):
-        """The signed-in person, {"n", "e", "r"}, or None."""
+        """The signed-in person, {"n", "e", "r", "u"}, or None."""
         if not hasattr(self, "_viewer"):
-            self._viewer = session_viewer(self.read_cookie(COOKIE))
+            self._viewer = live_viewer(session_viewer(self.read_cookie(COOKIE)))
         return self._viewer
 
     def signed_in(self):
@@ -1520,21 +1565,29 @@ class Handler(BaseHTTPRequestHandler):
             reload_brand()
             log(f"{who} ({self.ip()}): brand v{meta['version']} ({meta['note']})")
             return self.json(200, meta)
-        m = re.match(r"^/api/reports/([a-z0-9-]+)/(archive|unarchive|restore|details|unlock)$", path)
+        m = re.match(r"^/api/reports/([a-z0-9-]+)/(archive|unarchive|restore|details|unlock|restricted)$", path)
         if not m:
             return self.json(404, {"error": "not found"})
         slug, action = m.groups()
         if not sees(store.get(slug), self.level()):
             return self.json(404, {"error": "not found"})
+        if action == "restricted" and not (LEVELS and self.level()):
+            return self.json(404 if not LEVELS else 403, {"error": "not found" if not LEVELS else "forbidden"})
         try:
-            if action == "restore":
+            if action == "restricted":
+                on = json.loads(self.body(10_000) or b"{}").get("restricted")
+                if not isinstance(on, bool):
+                    return self.json(400, {"error": "restricted must be true or false"})
+                meta = store.update_details(slug, who, person=True, restricted=on)
+                action = f"restricted={'on' if on else 'off'}"
+            elif action == "restore":
                 v = int(json.loads(self.body(10_000) or b"{}").get("version"))
                 meta = store.restore(slug, v, who)
             elif action == "details":
                 body = json.loads(self.body(10_000) or b"{}")
                 try:
                     meta = store.update_details(slug, who, person=True,
-                                                **{k: body[k] for k in LOCKABLE if isinstance(body.get(k), str)})
+                                                **{k: body[k] for k in TEXT_FIELDS if isinstance(body.get(k), str)})
                 except ValueError as e:
                     if store.get(slug):
                         return self.json(400, {"error": str(e)})
@@ -1613,6 +1666,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(403, page("message.html", title=esc(T["no_access"]), text=esc(T["no_access_text"])),
                              headers={"Content-Security-Policy": PAGE_CSP, "Cache-Control": "no-store", "Set-Cookie": done})
         viewer = {"n": name, "e": str(c.get("email") or "")[:120], "r": bool(LEVELS and RESTRICTED_GROUP in groups)}
+        ident = str(c["sub"]) if UUID.match(str(c["sub"])) else str(c.get("preferred_username") or "")
+        if ident:
+            viewer["u"] = ident[:150]
         log(f"{name} signed in from {self.ip()}{f' ({RESTRICTED_LABEL})' if viewer['r'] else ''}")
         return self.redirect(flow.get("x") or "/", {"Set-Cookie": [done, self.cookie(make_session(viewer), SESSION_SECONDS)]})
 
@@ -1669,6 +1725,7 @@ def main():
          if AUTH == "oidc" else "password"),
         ("levels", f"{RESTRICTED_LABEL}: group {RESTRICTED_GROUP}, agents {', '.join(sorted(RESTRICTED_KEYS)) or '-'}"
                    + (f", owners {', '.join(f'{a}={o}' for a, o in sorted(AGENT_OWNERS.items()))}" if AGENT_OWNERS else "")
+                   + (f", people follow Authentik ({AUTHENTIK_CACHE_SECONDS:g} s)" if follows_authentik() else "")
          if LEVELS else "one"),
         ("agents", f"{len(KEYS)} key(s): {', '.join(sorted(KEYS.values())) or '-'}"),
         ("reports", f"{len(reports)} ({sum(1 for m in reports if m.get('archived'))} archived) in {DATA}"),

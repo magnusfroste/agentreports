@@ -24,7 +24,7 @@ RESERVED = {"index", "api", "mcp", "login", "logout", "health", "r", "static", "
 FORMATS = {"html": ".html", "markdown": ".md"}
 DETAILS = ("title", "description", "category", "tags", "restricted")
 # What a person can set in the browser; once set there, an agent's new version keeps it (see locked in meta.json).
-LOCKABLE = ("title", "description", "category")
+LOCKABLE = ("title", "description", "category", "restricted")
 ATTACHMENT = re.compile(r"^[a-z0-9][a-z0-9._-]{0,60}\.(csv|json)$")
 MAX_ATTACHMENT, MAX_ATTACHMENTS = 5 * 1024 * 1024, 10
 MAX_BYTES = int(os.environ.get("MAX_REPORT_BYTES", str(10 * 1024 * 1024)))
@@ -236,8 +236,9 @@ class Store:
             return ({**meta, "kept": kept} if kept else meta), changed
 
     def update_details(self, slug, by, person=False, **details):
-        """Change title, description, category or tags. person=True (the browser) also locks what it sets,
-        so an agent cannot change it back; an agent changing a locked field gets a ValueError."""
+        """Change title, description, category, tags or restricted. person=True (the browser) also locks what it
+        sets, so an agent cannot change it back (restricted only when on); an agent changing a locked field gets a
+        ValueError."""
         details = clean_details(**{k: v for k, v in details.items() if k in DETAILS})
         if not details:
             raise ValueError("nothing to change: give title, description, category, tags or restricted")
@@ -251,6 +252,9 @@ class Store:
                 for k in details:
                     if k in LOCKABLE:
                         locked[k] = {"by": by, "at": stamp}
+                # Restricted by a person stays restricted; made public by a person, an agent may still restrict it.
+                if details.get("restricted") is False:
+                    locked.pop("restricted", None)
             else:
                 refused = [k for k in details if k in locked and details[k] != meta.get(k)]
                 if refused:
