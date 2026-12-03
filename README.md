@@ -1,6 +1,6 @@
 # AgentReports
 
-**Your agents publish reports over MCP. Your people read them behind a password.**
+**Your agents publish reports over MCP. Your people read them behind a password or your single sign-on.**
 
 *A companion to [AgentHotel](https://www.agenthotel.org), like [AgentTake](https://take.agenthotel.org); it runs anywhere on its own.*
 
@@ -31,6 +31,8 @@ The start page used to be something an agent wrote, and an agent could rewrite i
 - **Stale writes are refused** when the agent says which version it built on (`expected_version`), so two agents editing the same report don't silently undo each other.
 - **Reports run in a sandbox.** A report is HTML an agent wrote, so it is served with `Content-Security-Policy: sandbox`: its scripts, charts and filters work, but it has no access to the reader's session and cannot archive, restore or read anything on their behalf.
 - **One key per agent installation** (`MCP_KEYS=hermes:…,laptop:…`). Every version records who published it; one key can be revoked without touching the others.
+- **People by name, with single sign-on.** With `AUTH=oidc` people sign in through your identity provider (Authentik, Keycloak, Entra, Google …) instead of sharing a password, and archive, restore and rename are recorded under their name (see [Single sign-on](#single-sign-on)).
+- **Two levels, if you want them.** Reports an agent marks `restricted` exist only for people in one group, e.g. management, and for the agents allowed to (see [Two levels](#two-levels)).
 - **Who asked, when an agent is shared.** An agent several people talk to can pass `requested_by`; the card then says *Ana Lind via Hermes*. That part is the agent's word, so it is always shown next to the key's name, never instead of it.
 
 ## The app
@@ -62,6 +64,43 @@ mcp_servers:
       Authorization: "Bearer ${REPORTS_MCP_KEY}"
 ```
 
+## Single sign-on
+
+Set `AUTH=oidc` and register AgentReports as a confidential OpenID Connect client with the redirect URI `<PUBLIC_URL>/auth/callback`:
+
+```
+AUTH=oidc
+PUBLIC_URL=https://reports.example.com
+OIDC_ISSUER=https://auth.example.com/application/o/reports/
+OIDC_CLIENT_ID=reports
+OIDC_CLIENT_SECRET=…
+OIDC_REQUIRED_GROUP=reports        # optional: only people in this group get in
+```
+
+Sign-in is the authorization code flow with PKCE (S256), `state` bound to the browser by a short-lived signed cookie, and `nonce`. The ID token comes straight from the token endpoint over verified TLS with the client secret, and its issuer, audience, expiry and nonce are checked (OpenID Connect Core 3.1.3.7). The session cookie is signed with a key derived from the client secret and lasts `SESSION_HOURS` (default 12); it carries the person's name and level and nothing else. `REPORTS_PASSWORD` is not used in this mode.
+
+Groups come from the ID token's `groups` claim (Authentik sends it with the `profile` scope; elsewhere add a groups claim). Sign-out ends the session here; the provider's session is the provider's.
+
+## Two levels
+
+```
+RESTRICTED_GROUP=reports-mgmt      # people in this group see restricted reports
+RESTRICTED_LABEL=Management        # the badge, and how agents are told about it
+RESTRICTED_KEYS=finance-bot        # agent keys that may see and publish them
+```
+
+A report published with `restricted: true` is shown with the badge to people in `RESTRICTED_GROUP` and to agents in `RESTRICTED_KEYS`. For everyone else it does not exist: not in the list, not by its address, not to agents (its slug is just "taken"). Only someone who has the level can mark a report restricted or lift it (`update_report_details`). With the password the one shared reader sees everything.
+
+**An agent that works for one person** gets that person's level, looked up in Authentik (at most a minute old):
+
+```
+AGENT_OWNERS=hermes-ana=ana,hermes-bo=bo       # key name = owner's username (or uuid)
+AUTHENTIK_URL=https://auth.example.com
+AUTHENTIK_TOKEN=…                              # may view users and groups
+```
+
+If the owner is deactivated or leaves `OIDC_REQUIRED_GROUP`, the agent can do nothing; when Authentik cannot be asked, it is refused rather than guessed. Its reports are marked as asked for by the owner unless it says otherwise.
+
 ## Tools
 
 | Tool | What it does |
@@ -81,7 +120,10 @@ Reports link to each other with relative links (`other-report.html`), so a set o
 
 | Variable | |
 |---|---|
-| `REPORTS_PASSWORD` | Required, 20+ characters. Ten wrong attempts lock an address out for 15 minutes. |
+| `AUTH` | `password` (default) or `oidc` (see [Single sign-on](#single-sign-on)). |
+| `REPORTS_PASSWORD` | With `AUTH=password`: required, 20+ characters. Ten wrong attempts lock an address out for 15 minutes. |
+| `OIDC_*`, `SESSION_HOURS` | With `AUTH=oidc`, see above. |
+| `RESTRICTED_GROUP`, `RESTRICTED_LABEL`, `RESTRICTED_KEYS`, `AGENT_OWNERS`, `AUTHENTIK_URL`, `AUTHENTIK_TOKEN` | Optional, see [Two levels](#two-levels). |
 | `MCP_KEYS` | `name:key,name:key`, keys 32+ characters (`openssl rand -hex 32`). The name is who published, on every version. |
 | `AGENT_NAMES` | Optional names to show instead: `ana=Ana Lind,server=Hermes`. Give a person's new laptop a new key with the same shown name; revoke the old key. |
 | `SITE_TITLE`, `SITE_SUBTITLE` | Heading of the start page. |
@@ -97,7 +139,7 @@ Reports link to each other with relative links (`other-report.html`), so a set o
 
 ### Your logo, colours and fonts
 
-Mount a folder and point `BRAND_DIR` at it. Whatever is in it replaces the default; anything missing stays as it was.
+Mount a folder and point `BRAND_DIR` at it (with the compose file: `BRAND_PATH=/path/on/host` and `BRAND_DIR=/brand`). Whatever is in it replaces the default; anything missing stays as it was.
 
 ```
 brand/
@@ -218,7 +260,7 @@ docker compose exec reports python server.py import /import --by hermes --detail
 
 ## Security check
 
-`tools/security_check.py` checks a running site from the outside, as a stranger would: only the sign-in page and public assets answer without signing in; pages, reports, versions, details, the API, the look page and served files lead to the sign-in page (also for real reports and odd paths); forged sessions are refused; archive, restore, rename, unlock and brand restore need a session from the site's own page; MCP takes only the keys in `MCP_KEYS` (no key, random keys, a changed, cut, extended or re-cased valid key, Basic, the key's name or a key in the URL are refused). It never tries passwords, so it locks nobody out.
+`tools/security_check.py` checks a running site from the outside, as a stranger would: only the sign-in page and public assets answer without signing in; pages, reports, versions, details, the API, the look page and served files lead to the sign-in page (also for real reports and odd paths); forged sessions are refused; with single sign-on, that `/login` uses PKCE, state and nonce, returns only to this site and that callbacks without the browser's own sign-in or with the wrong state are refused; archive, restore, rename, unlock and brand restore need a session from the site's own page; MCP takes only the keys in `MCP_KEYS` (no key, random keys, a changed, cut, extended or re-cased valid key, Basic, the key's name or a key in the URL are refused). It never tries passwords, so it locks nobody out.
 
 ```bash
 AR_CHECK_KEY=<one key from MCP_KEYS> python3 tools/security_check.py https://reports.example.com --out protocol.md

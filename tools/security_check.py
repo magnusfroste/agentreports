@@ -118,12 +118,40 @@ def main():
         slugs = ["report"]  # a made-up slug still has to lead to the sign-in page, not to a 404 or a page
 
     # --- 1. the only things that answer without signing in ---
-    public = ["/login", "/robots.txt", "/favicon.svg", "/favicon.ico", "/apple-touch-icon.png",
+    s, h, b = site.req("GET", "/login")
+    sso = s == 303 and not h.get("location", "").startswith("/")
+    if sso:
+        # Single sign-on (AUTH=oidc): /login sends people to the provider with a fresh, bound sign-in.
+        loc = urllib.parse.urlsplit(h.get("location", ""))
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(loc.query).items()}
+        flow = h.get("set-cookie", "")
+        p.check("Sign-in", "/login sends people to the sign-in provider over https", loc.scheme == "https",
+                f"{loc.scheme}://{loc.netloc}")
+        p.check("Sign-in", "with code flow, PKCE (S256), state and nonce",
+                q.get("response_type") == "code" and q.get("code_challenge_method") == "S256"
+                and len(q.get("code_challenge", "")) >= 43 and len(q.get("state", "")) >= 20 and len(q.get("nonce", "")) >= 20,
+                ", ".join(sorted(q)))
+        p.check("Sign-in", "back only to this site's /auth/callback",
+                q.get("redirect_uri") == a.base.rstrip("/") + "/auth/callback", q.get("redirect_uri", ""))
+        p.check("Sign-in", "the sign-in is bound to this browser (HttpOnly cookie, no session yet)",
+                flow.startswith("ar_oidc=") and "HttpOnly" in flow and "ar_session=" not in flow, flow[:40])
+        s2, h2, _ = site.req("GET", "/login")
+        p.check("Sign-in", "every sign-in gets a new state",
+                urllib.parse.parse_qs(urllib.parse.urlsplit(h2.get("location", "")).query).get("state") != [q.get("state")], "")
+        for label, path, cookie in (("without the browser's sign-in cookie", f"/auth/callback?code=x&state={q.get('state', '')}", ""),
+                                    ("with a forged sign-in cookie", f"/auth/callback?code=x&state={q.get('state', '')}",
+                                     f"ar_oidc={int(time.time()) + 600}.{secrets.token_urlsafe(40)}.{secrets.token_hex(32)}"),
+                                    ("with the wrong state", "/auth/callback?code=x&state=" + secrets.token_urlsafe(24),
+                                     flow.split(";")[0])):
+            s3, h3, _ = site.req("GET", path, headers={"Cookie": cookie} if cookie else {})
+            p.check("Sign-in", f"a callback {label} is refused and sets no session",
+                    s3 in (400, 403) and "ar_session=" not in h3.get("set-cookie", "").replace("ar_session=;", ""), f"{s3}")
+    public = ["/login?out=1" if sso else "/login", "/robots.txt", "/favicon.svg", "/favicon.ico", "/apple-touch-icon.png",
               "/static/app.css", "/static/app.js", "/static/theme.js", "/static/brand.css"]
     for path in public:
         s, h, b = site.req("GET", path)
         p.check("Public", f"{path} is public (an asset or the sign-in page)", s in (200, 404), f"{s}")
-    s, h, b = site.req("GET", "/login")
+    s, h, b = site.req("GET", public[0])
     p.check("Public", "the sign-in page sets no session", "ar_session" not in h.get("set-cookie", ""), "")
     p.check("Public", "the sign-in page may not be framed", "frame-ancestors 'none'" in h.get("content-security-policy", ""),
             h.get("content-security-policy", "")[:60])
@@ -150,7 +178,9 @@ def main():
     # --- 3. forged and stale sessions ---
     now = int(time.time())
     forged = [f"{now + 86400}.{secrets.token_hex(32)}", f"{now - 10}.{'0' * 64}", "123.abc", "x", "",
-              f"{now + 86400}", f"{now + 86400}.", "../../etc/passwd", f"{now + 86400}.{secrets.token_hex(32)}; ar_session=y"]
+              f"{now + 86400}", f"{now + 86400}.", "../../etc/passwd", f"{now + 86400}.{secrets.token_hex(32)}; ar_session=y",
+              # the signed form (0.4+): a made-up person with every level
+              f"{now + 86400}.eyJuIjoieCIsInIiOnRydWV9.{secrets.token_hex(32)}", f"{now + 86400}.eyJuIjoieCIsInIiOnRydWV9."]
     for value in forged:
         s, h, b = site.req("GET", "/api/reports", headers={"Cookie": f"ar_session={value}"})
         p.check("Sessions", f"forged session {value[:24]!r} is refused", to_login(s, h), f"{s}")
@@ -169,7 +199,7 @@ def main():
     s, h, b = site.req("POST", "/login", urllib.parse.urlencode({"password": "", "next": "/"}).encode(),
                        {"Content-Type": "application/x-www-form-urlencoded"})
     p.check("Sign-in", "an empty password is refused and sets no session",
-            s in (401, 429) and "ar_session=" not in h.get("set-cookie", "").replace("ar_session=;", ""), f"{s}")
+            (s in (401, 429) or (sso and to_login(s, h))) and "ar_session=" not in h.get("set-cookie", "").replace("ar_session=;", ""), f"{s}")
 
     # --- 5. agents: only the keys in MCP_KEYS ---
     hello = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}

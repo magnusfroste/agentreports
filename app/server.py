@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AgentReports: agents publish reports over MCP, people read them behind a password.
+"""AgentReports: agents publish reports over MCP, people read them behind a password or a single sign-on.
 
 Agents can add and change reports, never remove or hide them, and never touch the start page: it
 is generated from each report's title, description and category. Every publish is a new version;
@@ -30,8 +30,24 @@ Environment:
                         whatever is there replaces the default, the rest stays
   DATA_DIR / PORT       default /data, 8000
 
-Routes: / | /<slug>.html | /r/<slug> | /r/<slug>/v/<n> | /api/reports... | POST /mcp | /login | /health
+Single sign-on instead of the password (AUTH=oidc), e.g. with Authentik, Keycloak or Entra:
+  OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET   a confidential client; its redirect URI is
+                        PUBLIC_URL/auth/callback. OIDC_SCOPES default "openid profile email"
+  OIDC_REQUIRED_GROUP   optional: only people with this group in the ID token's groups claim get in
+  SESSION_HOURS         how long a sign-in lasts (default 12 with oidc, 720 with the password)
+
+Two levels (optional): reports marked restricted are seen only by people in RESTRICTED_GROUP (from
+the groups claim) and by the agents allowed to; for everyone else they do not exist.
+  RESTRICTED_GROUP      e.g. reports-management; empty = one level, as before
+  RESTRICTED_LABEL      what the level is called on the site, e.g. Management
+  RESTRICTED_KEYS       agent key names that may see and publish restricted reports
+  AGENT_OWNERS          name=owner pairs: an agent that works for one person gets that person's level,
+                        and may publish only while the person may sign in; needs AUTHENTIK_URL and
+                        AUTHENTIK_TOKEN (view users and groups) to look the owner up, at most a minute old
+
+Routes: / | /<slug>.html | /r/<slug> | /r/<slug>/v/<n> | /api/reports... | POST /mcp | /login | /auth/callback | /health
 """
+import base64
 import hashlib
 import hmac
 import html
@@ -41,6 +57,7 @@ import mimetypes
 import os
 import platform
 import re
+import secrets
 import shutil
 import sys
 import threading
@@ -72,9 +89,26 @@ UPDATE_REPO = os.environ.get("UPDATE_REPO", "magnusfroste/agentreports").strip()
 DEPLOY_HOOK_URL = os.environ.get("DEPLOY_HOOK_URL", "").strip()
 REPORT_STYLE = os.environ.get("REPORT_STYLE", "on").strip().lower() not in ("off", "0", "false", "no")
 AGENT_BRANDING = os.environ.get("AGENT_BRANDING", "on").strip().lower() not in ("off", "0", "false", "no")
+AUTH = os.environ.get("AUTH", "password").strip().lower()
+OIDC_ISSUER = os.environ.get("OIDC_ISSUER", "").strip()
+OIDC_CLIENT_ID = os.environ.get("OIDC_CLIENT_ID", "").strip()
+OIDC_CLIENT_SECRET = os.environ.get("OIDC_CLIENT_SECRET", "")
+OIDC_SCOPES = os.environ.get("OIDC_SCOPES", "").strip() or "openid profile email"
+OIDC_REQUIRED_GROUP = os.environ.get("OIDC_REQUIRED_GROUP", "").strip()
+RESTRICTED_GROUP = os.environ.get("RESTRICTED_GROUP", "").strip()
+LEVELS = bool(RESTRICTED_GROUP)
+RESTRICTED_LABEL = (" ".join(os.environ.get("RESTRICTED_LABEL", "").split())[:40]
+                    or {"en": "Restricted", "sv": "Begränsad"}[LANG])
+RESTRICTED_KEYS = {n.strip() for n in os.environ.get("RESTRICTED_KEYS", "").split(",") if n.strip()}
+AGENT_OWNERS = {k.strip(): v.strip() for k, _, v in
+                (p.partition("=") for p in os.environ.get("AGENT_OWNERS", "").split(",")) if k.strip() and v.strip()}
+AUTHENTIK_URL = os.environ.get("AUTHENTIK_URL", "").strip().rstrip("/")
+AUTHENTIK_TOKEN = os.environ.get("AUTHENTIK_TOKEN", "")
 SESSION_DAYS = 30
+SESSION_SECONDS = int(float(os.environ.get("SESSION_HOURS", "") or (12 if AUTH == "oidc" else SESSION_DAYS * 24)) * 3600)
 LOCKOUT_FAILS, LOCKOUT_SECONDS = 10, 900
 COOKIE = "ar_session"
+FLOW_COOKIE = "ar_oidc"
 REPORT_CSP = ("sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms allow-modals "
               "allow-downloads allow-top-navigation-by-user-activation; frame-ancestors 'self'")
 PAGE_CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
@@ -159,23 +193,155 @@ WORDS = {
            "empty_archive": "Inget arkiverat. Arkivera en rapport från dess meny (⋯) för att dölja den från startsidan."},
 }
 T = WORDS[LANG]
+T["restricted"] = RESTRICTED_LABEL
+T.update({"en": {"signed_out": "Signed out", "signed_out_text": "You are signed out of the reports.",
+                 "sign_in_failed": "Sign-in did not work", "sign_in_failed_text": "Open the reports again to sign in.",
+                 "no_access": "No access", "no_access_text": "You do not have access to these reports. Ask your administrator."},
+          "sv": {"signed_out": "Utloggad", "signed_out_text": "Du är utloggad från rapporterna.",
+                 "sign_in_failed": "Inloggningen fungerade inte", "sign_in_failed_text": "Öppna rapporterna igen för att logga in.",
+                 "no_access": "Ingen åtkomst", "no_access_text": "Du har inte tillgång till rapporterna. Fråga din administratör."}}[LANG])
 
 
 # --- people: password, session cookie, lockout ----------------------------------------------
 
-SESSION_KEY = hmac.new(PASSWORD.encode(), b"agentreports-session-v1", hashlib.sha256).digest()
+SESSION_KEY = hmac.new((OIDC_CLIENT_SECRET if AUTH == "oidc" else PASSWORD).encode(), b"agentreports-session-v1",
+                       hashlib.sha256).digest()
 _fails, _fails_lock = {}, threading.Lock()
 
 
-def make_session():
-    exp = str(int(time.time()) + SESSION_DAYS * 86400)
-    return f"{exp}.{hmac.new(SESSION_KEY, exp.encode(), hashlib.sha256).hexdigest()}"
+def b64(raw):
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-def session_ok(value):
-    exp, _, mac = (value or "").partition(".")
-    good = hmac.new(SESSION_KEY, exp.encode(), hashlib.sha256).hexdigest()
-    return bool(mac) and hmac.compare_digest(mac, good) and exp.isdigit() and int(exp) > time.time()
+def unb64(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def sign(kind, obj, seconds):
+    """A value only this server can have made: exp.payload.mac, payload base64 JSON."""
+    exp, payload = str(int(time.time()) + seconds), b64(json.dumps(obj, separators=(",", ":")).encode())
+    return f"{exp}.{payload}.{hmac.new(SESSION_KEY, f'{kind}.{exp}.{payload}'.encode(), hashlib.sha256).hexdigest()}"
+
+
+def unsign(kind, value):
+    parts = (value or "").split(".")
+    if len(parts) != 3:
+        return None
+    exp, payload, mac = parts
+    good = hmac.new(SESSION_KEY, f"{kind}.{exp}.{payload}".encode(), hashlib.sha256).hexdigest()
+    if not (hmac.compare_digest(mac, good) and exp.isdigit() and int(exp) > time.time()):
+        return None
+    try:
+        return json.loads(unb64(payload))
+    except ValueError:
+        return None
+
+
+def make_session(viewer):
+    """viewer: {"n": name, "e": e-mail, "r": sees restricted reports}. The password gives one shared viewer."""
+    return sign("session", viewer, SESSION_SECONDS)
+
+
+def session_viewer(value):
+    if AUTH == "password" and (value or "").count(".") == 1:
+        # A session from before 0.4 (exp.mac): still good until it runs out.
+        exp, _, mac = value.partition(".")
+        good = hmac.new(SESSION_KEY, exp.encode(), hashlib.sha256).hexdigest()
+        ok = bool(mac) and hmac.compare_digest(mac, good) and exp.isdigit() and int(exp) > time.time()
+        return {"n": "", "r": True} if ok else None
+    viewer = unsign("session", value)
+    return viewer if isinstance(viewer, dict) else None
+
+
+def sees(meta, level):
+    """May this reader or agent see the report? A restricted report does not exist for the others."""
+    return bool(meta) and (not LEVELS or not meta.get("restricted") or bool(level))
+
+
+def visible(level):
+    return [m for m in store.all() if sees(m, level)]
+
+
+# --- single sign-on (AUTH=oidc) -------------------------------------------------------------
+
+_oidc = {"at": 0, "doc": None}
+
+
+def http_json(url, form=None, headers=None):
+    req = urllib.request.Request(url, data=urllib.parse.urlencode(form).encode() if form is not None else None,
+                                 headers={"Accept": "application/json", "User-Agent": f"agentreports/{VERSION}",
+                                          **(headers or {})})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.loads(r.read())
+
+
+def oidc_config():
+    if not _oidc["doc"] or time.time() - _oidc["at"] > 3600:
+        doc = http_json(OIDC_ISSUER.rstrip("/") + "/.well-known/openid-configuration")
+        if doc.get("issuer") != OIDC_ISSUER:
+            raise ValueError(f"the provider calls itself {doc.get('issuer')!r}, OIDC_ISSUER is {OIDC_ISSUER!r}")
+        _oidc.update(at=time.time(), doc=doc)
+    return _oidc["doc"]
+
+
+def oidc_claims(code, flow):
+    """Exchange the code and check the ID token. The token comes straight from the provider's token endpoint
+    over verified TLS, authenticated with the client secret, so its issuer is proven by the connection
+    (OpenID Connect Core 3.1.3.7, step 6); the claims are checked here."""
+    doc = oidc_config()
+    tok = http_json(doc["token_endpoint"], {
+        "grant_type": "authorization_code", "code": code, "redirect_uri": PUBLIC_URL + "/auth/callback",
+        "client_id": OIDC_CLIENT_ID, "client_secret": OIDC_CLIENT_SECRET, "code_verifier": flow["v"]})
+    parts = str(tok.get("id_token") or "").split(".")
+    if len(parts) != 3:
+        raise ValueError("no ID token (is the openid scope allowed?)")
+    c = json.loads(unb64(parts[1]))
+    aud = c.get("aud") if isinstance(c.get("aud"), list) else [c.get("aud")]
+    if c.get("iss") != OIDC_ISSUER:
+        raise ValueError(f"ID token from {c.get('iss')!r}")
+    if OIDC_CLIENT_ID not in aud or (len(aud) > 1 and c.get("azp") != OIDC_CLIENT_ID):
+        raise ValueError("ID token for another client")
+    if not isinstance(c.get("exp"), (int, float)) or c["exp"] < time.time() - 60:
+        raise ValueError("ID token expired")
+    if not c.get("nonce") or not hmac.compare_digest(str(c["nonce"]), flow["n"]):
+        raise ValueError("ID token for another sign-in (nonce)")
+    if not c.get("sub"):
+        raise ValueError("ID token without sub")
+    return c
+
+
+# --- agents that work for one person: their level follows the person -------------------------
+
+_owners = {}
+UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+
+def owner_state(who):
+    """{"ok": may publish, "r": restricted level, "name": the owner's name} for an agent in AGENT_OWNERS, from
+    Authentik, at most a minute old. Raises when Authentik cannot be asked: the caller refuses then."""
+    owner = AGENT_OWNERS[who]
+    hit = _owners.get(owner)
+    if hit and time.time() - hit[0] < 60:
+        return hit[1]
+    field = "uuid" if UUID.match(owner) else "username"
+    try:
+        people = http_json(f"{AUTHENTIK_URL}/api/v3/core/users/?{field}={urllib.parse.quote(owner)}&include_groups=true",
+                           headers={"Authorization": f"Bearer {AUTHENTIK_TOKEN}"}).get("results", [])
+    except (OSError, ValueError) as e:
+        log(f"{who}: owner {owner} could not be looked up: {e}")
+        raise ValueError("Your owner's access cannot be checked right now. Try again in a minute.")
+    person = people[0] if len(people) == 1 else {}
+    groups = {g.get("name") for g in person.get("groups_obj") or []}
+    ok = bool(person.get("is_active")) and (not OIDC_REQUIRED_GROUP or OIDC_REQUIRED_GROUP in groups)
+    state = {"ok": ok, "r": ok and RESTRICTED_GROUP in groups, "name": person.get("name") or owner}
+    _owners[owner] = (time.time(), state)
+    return state
+
+
+def agent_level(who):
+    if not LEVELS or who in RESTRICTED_KEYS:
+        return True
+    return owner_state(who)["r"] if who in AGENT_OWNERS else False
 
 
 def password_ok(given):
@@ -258,15 +424,28 @@ def public(meta):
             "created_by_text": who_text(meta.get("created_by"), meta.get("created_for")),
             "updated_by_text": who_text(meta.get("updated_by"), meta.get("updated_for")),
             "archived": bool(meta.get("archived")), "draft": bool(meta.get("draft")),
+            "restricted": bool(LEVELS and meta.get("restricted")),
             "set_by_person": sorted(meta.get("locked") or {}), "url": url_of(meta["slug"])}
 
 
 # --- MCP tools ------------------------------------------------------------------------------
 
-def t_publish(a, who):
+def restricted_arg(a, level):
+    """publish_report's and update_report_details' restricted: None = leave as it is."""
+    if not LEVELS or a.get("restricted") is None:
+        return None
+    if a["restricted"] and not level:
+        raise ValueError(f"You may not publish {RESTRICTED_LABEL} reports.")
+    return bool(a["restricted"])
+
+
+def t_publish(a, who, level):
     title = a.get("title")
     slug = a.get("slug") or slugify(title or "")
     existed = store.get(slug)
+    if existed and not sees(existed, level):
+        raise ValueError(f"The address '{slug}' is taken. Choose another slug.")
+    restricted = restricted_arg(a, level)
     fmt = a.get("format") or "html"
     description = a.get("description") if a.get("description") is not None else (existed or {}).get("description")
     attachments = decode_attachments(a.get("attachments"))
@@ -283,7 +462,7 @@ def t_publish(a, who):
                                   requested_by=a.get("requested_by"), draft=None if draft is None else bool(draft),
                                   attachments=attachments,
                                   title=title, description=a.get("description"), category=a.get("category"),
-                                  tags=a.get("tags"))
+                                  tags=a.get("tags"), restricted=restricted)
     log(f"{who}: published {slug} v{meta['version']}{' (draft)' if meta.get('draft') else ''}"
         f"{'' if changed else ' (same content)'}{f', {len(warnings)} warnings' if warnings else ''}")
     kept = meta.pop("kept", {})
@@ -321,10 +500,11 @@ def decode_attachments(items):
     return out
 
 
-def t_check(a):
+def t_check(a, level):
     fmt = a.get("format") or "html"
     data = {n: b for n, b in decode_attachments(a.get("attachments")).items() if b is not None}
     existing = store.get(a["slug"]) if a.get("slug") else None
+    existing = existing if sees(existing, level) else None
     if existing:
         data = {**store.attachments(a["slug"]), **data}
     description = a.get("description") if a.get("description") is not None else (existing or {}).get("description")
@@ -334,25 +514,27 @@ def t_check(a):
                     else "Nothing to fix."}
 
 
-def t_details(a, who):
+def t_details(a, who, level):
     try:
+        if not sees(store.get(a.get("slug") or ""), level):
+            raise KeyError(a.get("slug"))
         meta = store.update_details(a.get("slug"), who, title=a.get("title"), description=a.get("description"),
-                                    category=a.get("category"), tags=a.get("tags"))
+                                    category=a.get("category"), tags=a.get("tags"), restricted=restricted_arg(a, level))
     except KeyError:
         raise ValueError(f"No report '{a.get('slug')}'. See list_reports.")
     return public(meta)
 
 
-def t_list(a):
+def t_list(a, level):
     q = (a.get("query") or "").lower()
-    rows = [m for m in store.all()
+    rows = [m for m in visible(level)
             if (a.get("include_archived") or not m.get("archived"))
             and (a.get("include_drafts") or not m.get("draft"))
             and (not a.get("category") or (m.get("category") or "").lower() == a["category"].lower())
             and (not q or q in " ".join([m["slug"], m["title"], m.get("description", ""), m.get("category", "")]
                                         + m.get("tags", [])).lower())]
     cats = {}
-    for m in store.all():
+    for m in visible(level):
         if not m.get("archived"):
             cats[m.get("category") or ""] = cats.get(m.get("category") or "", 0) + 1
     return {"count": len(rows), "reports": [public(m) for m in rows],
@@ -360,9 +542,9 @@ def t_list(a):
             "note": "Reuse an existing category when one fits, so the start page stays tidy."}
 
 
-def t_read(a):
+def t_read(a, level):
     found = store.content(a.get("slug") or "", a.get("version"))
-    if not found:
+    if not found or not sees(found[0], level):
         raise ValueError(f"No report '{a.get('slug')}'" + (f" version {a['version']}" if a.get("version") else ""))
     meta, data, info = found
     return {**public(meta), "content_version": info["version"], "content_format": info["format"],
@@ -371,9 +553,9 @@ def t_read(a):
             "note": "Pass expected_version=version to publish_report to make sure nobody published in between."}
 
 
-def t_versions(a):
+def t_versions(a, level):
     meta = store.get(a.get("slug") or "")
-    if not meta:
+    if not sees(meta, level):
         raise ValueError(f"No report '{a.get('slug')}'.")
     return {"slug": meta["slug"], "current": meta["version"],
             "versions": [{**v, "url": url_of(meta["slug"], v["version"])} for v in store.versions(meta["slug"])]}
@@ -576,7 +758,7 @@ def t_restore_brand(a, who):
 
 S = {"type": "string"}
 TOOLS = [
-    ("publish_report", lambda a, w: t_publish(a, w),
+    ("publish_report", lambda a, c: t_publish(a, c["who"], c["level"]),
      "Publish a report, or a new version of one, for people to read in the browser. Give a title, the "
      "content — preferably markdown (format=markdown, see report_style: key figures, notes, charts and tables in "
      "a few lines, always in the site's look) or a complete HTML page — a one-or-two sentence description "
@@ -605,32 +787,32 @@ TOOLS = [
                                      "content: '<CSV or JSON>'}]; kept with later versions unless given again (content "
                                      "null removes one). Send large data from a script, not through the model"}},
      ["title", "content"]),
-    ("check_report", lambda a, w: t_check(a),
+    ("check_report", lambda a, c: t_check(a, c["level"]),
      "Check a report before publishing it: errors that would stop it (a script instead of a page, markdown that "
      "does not parse) and warnings (no description, own colours, own menu, too wide for a phone, no sources). "
      "publish_report runs the same checks and returns the warnings.",
      {"content": S, "format": {**S, "enum": list(FORMATS)}, "description": S, "slug": S,
       "attachments": {"type": "array", "items": {"type": "object"}}}, ["content"]),
-    ("update_report_details", lambda a, w: t_details(a, w),
+    ("update_report_details", lambda a, c: t_details(a, c["who"], c["level"]),
      "Change the title, description, category or tags of a report without publishing new content. Not those a "
      "person set in the browser (set_by_person in list_reports).",
      {"slug": S, "title": S, "description": S, "category": S, "tags": {"type": "array", "items": S}}, ["slug"]),
-    ("list_reports", lambda a, w: t_list(a),
+    ("list_reports", lambda a, c: t_list(a, c["level"]),
      "The published reports with title, description, category, version and link, and the categories in use.",
      {"category": S, "query": {**S, "description": "Words in slug, title, description, category or tags"},
       "include_archived": {"type": "boolean"}, "include_drafts": {"type": "boolean"}}, []),
-    ("read_report", lambda a, w: t_read(a),
+    ("read_report", lambda a, c: t_read(a, c["level"]),
      "Read a report's content (the current version, or an older one), e.g. to build on it.",
      {"slug": S, "version": {"type": "integer"}}, ["slug"]),
-    ("report_versions", lambda a, w: t_versions(a),
+    ("report_versions", lambda a, c: t_versions(a, c["level"]),
      "Every version of a report: when, by whom, the note and a link to each.", {"slug": S}, ["slug"]),
 ]
 if AGENT_BRANDING:
     TOOLS += [
-        ("get_brand", lambda a, w: t_get_brand(a),
+        ("get_brand", lambda a, c: t_get_brand(a),
          "The site's look: current logo, fonts and colours, what agents changed, the history, and what may be set.",
          {}, []),
-        ("update_brand", lambda a, w: t_update_brand(a, w),
+        ("update_brand", lambda a, c: t_update_brand(a, c["who"]),
          "Change the site's look: colours, fonts, logo and icons, in one change that becomes one version (people "
          "can roll it back). E.g. to match a company's website: take its logo, fonts and colours. Files can be "
          "URLs (https, public sites), fetched by the server, so they do not pass through you. " + BRAND_HELP,
@@ -639,14 +821,21 @@ if AGENT_BRANDING:
                                                     + ", ".join(brandstore.IMAGES) + ", or fonts like body.woff2",
                     "items": {"type": "object"}},
           "note": {**S, "description": "What changed and why, e.g. 'colours and fonts from example.com'"}}, ["note"]),
-        ("restore_brand", lambda a, w: t_restore_brand(a, w),
+        ("restore_brand", lambda a, c: t_restore_brand(a, c["who"]),
          "Go back to an earlier look (a version from get_brand), or to the base look with version 0.",
          {"version": {"type": "integer"}}, ["version"]),
     ]
 if REPORT_STYLE:
-    TOOLS.insert(1, ("report_style", lambda a, w: t_style(a),
+    TOOLS.insert(1, ("report_style", lambda a, c: t_style(a),
                      "How reports on this site should look: the stylesheet to link, the classes to use, a page "
                      "skeleton and the rules. Call it before building a report.", {}, []))
+if LEVELS:
+    RESTRICTED_PROP = {"type": "boolean", "description": f"true: a {RESTRICTED_LABEL} report, seen only by people in "
+                       f"{RESTRICTED_LABEL} and agents allowed to; for everyone else it does not exist. false: everyone "
+                       "with access sees it. Leave out to keep it as it is (new reports: everyone)."}
+    for _n, _f, _d, _p, _r in TOOLS:
+        if _n in ("publish_report", "update_report_details"):
+            _p["restricted"] = RESTRICTED_PROP
 BY_NAME = {n: fn for n, fn, *_ in TOOLS}
 
 
@@ -684,7 +873,14 @@ def rpc(msg, who):
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"Unknown tool: {params.get('name')}"}}
         args = params.get("arguments") or {}
         try:
-            result = fn(args, who)
+            ctx = {"who": who, "level": agent_level(who)}
+            if who in AGENT_OWNERS:
+                owner = owner_state(who)
+                if not owner["ok"]:
+                    raise ValueError("The person this agent works for has no access to the reports any more.")
+                if params.get("name") == "publish_report" and not args.get("requested_by"):
+                    args = {**args, "requested_by": owner["name"]}
+            result = fn(args, ctx)
             return ok({"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=1)}],
                        "structuredContent": result, "isError": False})
         except (ValueError, KeyError, TypeError) as e:
@@ -962,9 +1158,9 @@ def update_info():
         return info
 
 
-def shell(slug=None):
+def shell(slug=None, level=True):
     """The app: reports in a panel on the left; the overview, or one report, on the right."""
-    reports = [public(m) for m in store.all()]
+    reports = [public(m) for m in visible(level)]
     return page("dashboard.html", subtitle=esc(SUBTITLE),
                 data=json_script({"lang": LANG, "words": T, "reports": reports, "open": slug,
                                   "site": TITLE, "brand_page": bool(AGENT_BRANDING or BRAND_DIR),
@@ -986,9 +1182,9 @@ def fmt_size(n):
     return f"{n / 1048576:.1f} MB" if n >= 1048576 else f"{max(1, round(n / 1024))} kB"
 
 
-def details(slug):
+def details(slug, level=True):
     meta = store.get(slug)
-    if not meta:
+    if not sees(meta, level):
         return None
     rows = []
     for v in store.versions(slug):
@@ -1009,10 +1205,12 @@ def details(slug):
                   for k in LOCKABLE if k in locked)
         + (f' <button class="link-btn" data-action="unlock" data-slug="{esc(slug)}">{esc(T["unlock"])}</button>' if len(locked) > 1 else "")
         + '</p>')
-    cats = sorted({m.get("category") for m in store.all() if m.get("category")})
+    cats = sorted({m.get("category") for m in visible(level) if m.get("category")})
     return page("details.html", title=esc(meta["title"]), slug=esc(slug), description=esc(meta.get("description") or ""),
                 category=esc(meta.get("category") or T["uncategorized"]), tags=tags,
                 category_raw=esc(meta.get("category") or ""), locked_note=locked_note,
+                restricted_badge=(f'<span class="badge restricted">{esc(T["restricted"])}</span>'
+                                  if LEVELS and meta.get("restricted") else ""),
                 category_options="".join(f'<option value="{esc(c)}">' for c in cats),
                 created=fmt_time(meta.get("created")), created_by=esc(who_text(meta.get("created_by"), meta.get("created_for"))),
                 updated=fmt_time(meta.get("updated")), updated_by=esc(who_text(meta.get("updated_by"), meta.get("updated_for"))),
@@ -1089,7 +1287,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "same-origin")
         self.send_header("X-Robots-Tag", "noindex, nofollow")
         for k, v in (headers or {}).items():
-            self.send_header(k, v)
+            for one in (v if isinstance(v, list) else [v]):
+                self.send_header(k, one)
         self.end_headers()
         if self.command != "HEAD":
             try:
@@ -1107,17 +1306,29 @@ class Handler(BaseHTTPRequestHandler):
     def redirect(self, where, headers=None):
         self.send(303, b"", headers={"Location": where, **(headers or {})})
 
-    def signed_in(self):
+    def read_cookie(self, name):
         c = http.cookies.SimpleCookie()
         try:
             c.load(self.headers.get("Cookie", ""))
         except http.cookies.CookieError:
-            return False
-        return COOKIE in c and session_ok(c[COOKIE].value)
+            return None
+        return c[name].value if name in c else None
 
-    def cookie(self, value, max_age):
+    def viewer(self):
+        """The signed-in person, {"n", "e", "r"}, or None."""
+        if not hasattr(self, "_viewer"):
+            self._viewer = session_viewer(self.read_cookie(COOKIE))
+        return self._viewer
+
+    def signed_in(self):
+        return self.viewer() is not None
+
+    def level(self):
+        return bool((self.viewer() or {}).get("r"))
+
+    def cookie(self, value, max_age, name=COOKIE, path="/"):
         secure = "; Secure" if PUBLIC_URL.startswith("https://") else ""
-        return f"{COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
+        return f"{name}={value}; Path={path}; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
 
     def body(self, limit):
         """The request body, read once. Connections are reused (HTTP/1.1): a body left unread would be taken
@@ -1141,6 +1352,7 @@ class Handler(BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_GET(self):
+        self.__dict__.pop("_viewer", None)
         path, _, query = self.path.partition("?")
         if path == "/health":
             return self.json(200, {"ok": True, "version": VERSION})
@@ -1174,29 +1386,37 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/login":
             if self.signed_in():
                 return self.redirect("/")
-            return self.ours(page("login.html", error="", next=esc(urllib.parse.parse_qs(query).get("next", ["/"])[0])))
+            q = urllib.parse.parse_qs(query)
+            if AUTH == "oidc":
+                if "out" in q:
+                    return self.ours(page("message.html", title=esc(T["signed_out"]), text=esc(T["signed_out_text"])))
+                return self.oidc_start(q.get("next", ["/"])[0])
+            return self.ours(page("login.html", error="", next=esc(q.get("next", ["/"])[0])))
+        if path == "/auth/callback" and AUTH == "oidc":
+            return self.oidc_callback(urllib.parse.parse_qs(query))
         if not self.signed_in():
             return self.redirect("/login?next=" + urllib.parse.quote(self.path, safe=""))
+        level = self.level()
 
         if path in ("/", "/index.html"):
-            return self.redirect("/") if path != "/" else self.ours(shell())
+            return self.redirect("/") if path != "/" else self.ours(shell(level=level))
         if path == "/brand":
             return self.ours(brand_page())
         if path == "/api/system/version":
             info = update_info() or {"current": VERSION}
             return self.json(200, {**info, "can_update": bool(DEPLOY_HOOK_URL)}, {"Cache-Control": "no-store"})
         if path == "/api/reports":
-            return self.json(200, {"reports": [public(m) for m in store.all()]}, {"Cache-Control": "no-store"})
+            return self.json(200, {"reports": [public(m) for m in visible(level)]}, {"Cache-Control": "no-store"})
         m = re.match(r"^/r/([a-z0-9-]+)/?$", path)
         if m:
-            return self.ours(shell(m.group(1))) if store.get(m.group(1)) else self.not_found()
+            return self.ours(shell(m.group(1), level)) if sees(store.get(m.group(1)), level) else self.not_found()
         m = re.match(r"^/r/([a-z0-9-]+)/info$", path)
         if m:
-            body = details(m.group(1))
+            body = details(m.group(1), level)
             return self.ours(body) if body else self.not_found()
         m = re.match(r"^/r/([a-z0-9-]+)/v/(\d+)/data/([a-z0-9][a-z0-9._-]{0,60}\.(?:csv|json))$", path)
         if m:
-            blob = store.attachments(m.group(1), int(m.group(2))).get(m.group(3)) if store.get(m.group(1)) else None
+            blob = store.attachments(m.group(1), int(m.group(2))).get(m.group(3)) if sees(store.get(m.group(1)), level) else None
             if blob is None:
                 return self.not_found()
             ctype = "text/csv; charset=utf-8" if m.group(3).endswith(".csv") else "application/json"
@@ -1204,19 +1424,19 @@ class Handler(BaseHTTPRequestHandler):
                                                 "Content-Security-Policy": "sandbox", "Cache-Control": "private, no-cache"})
         m = re.match(r"^/r/([a-z0-9-]+)/v/(\d+)$", path)
         if m:
-            return self.report(m.group(1), int(m.group(2)))
+            return self.report(m.group(1), int(m.group(2)), level)
         m = re.match(r"^/([a-z0-9][a-z0-9-]*)(\.html|\.md)?$", path)
         if m:
             if m.group(2) != ".html":  # /slug and /slug.md lead to the page
-                return self.redirect(f"/{m.group(1)}.html") if store.get(m.group(1)) else self.not_found()
-            return self.report(m.group(1))
+                return self.redirect(f"/{m.group(1)}.html") if sees(store.get(m.group(1)), level) else self.not_found()
+            return self.report(m.group(1), None, level)
         if FILES_DIR and (path + "/").startswith(FILES_ROUTE + "/"):
             return self.file(urllib.parse.unquote(path[len(FILES_ROUTE):]))
         return self.not_found()
 
-    def report(self, slug, version=None):
+    def report(self, slug, version=None, level=False):
         found = store.content(slug, version) if SLUG.match(slug) else None
-        if not found:
+        if not found or not sees(found[0], level):
             return self.not_found()
         meta, data, info = found
         if info["format"] == "markdown":
@@ -1259,6 +1479,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self._body = None
+        self.__dict__.pop("_viewer", None)
         try:
             self.body(20 * 1024 * 1024)  # always consume it, whatever the route does with it
         except ValueError:
@@ -1272,7 +1493,7 @@ class Handler(BaseHTTPRequestHandler):
         same_origin = self.headers.get("X-Requested-With") == "agentreports" and (
             not self.headers.get("Origin") or urllib.parse.urlparse(self.headers["Origin"]).netloc == self.headers.get("Host"))
         if path == "/logout":
-            return self.redirect("/login", {"Set-Cookie": self.cookie("", 0)})
+            return self.redirect("/login?out=1" if AUTH == "oidc" else "/login", {"Set-Cookie": self.cookie("", 0)})
         if not self.signed_in():
             return self.json(401, {"error": "sign in"})
         if not same_origin:
@@ -1290,19 +1511,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(502, {"error": "the platform did not accept the deploy"})
             log(f"browser ({self.ip()}): update requested via the deploy hook ({status})")
             return self.json(200, {"started": True, "from": VERSION})
+        who = (self.viewer() or {}).get("n") or "browser"
         if path == "/api/brand/restore" and AGENT_BRANDING:
             try:
-                meta = brands.restore(int(json.loads(self.body(10_000) or b"{}").get("version", 0)), "browser")
+                meta = brands.restore(int(json.loads(self.body(10_000) or b"{}").get("version", 0)), who)
             except (KeyError, ValueError, TypeError):
                 return self.json(404, {"error": "not found"})
             reload_brand()
-            log(f"browser ({self.ip()}): brand v{meta['version']} ({meta['note']})")
+            log(f"{who} ({self.ip()}): brand v{meta['version']} ({meta['note']})")
             return self.json(200, meta)
         m = re.match(r"^/api/reports/([a-z0-9-]+)/(archive|unarchive|restore|details|unlock)$", path)
         if not m:
             return self.json(404, {"error": "not found"})
         slug, action = m.groups()
-        who = "browser"
+        if not sees(store.get(slug), self.level()):
+            return self.json(404, {"error": "not found"})
         try:
             if action == "restore":
                 v = int(json.loads(self.body(10_000) or b"{}").get("version"))
@@ -1337,13 +1560,61 @@ class Handler(BaseHTTPRequestHandler):
             nxt = "/"
         if locked(ip):
             return self.ours(page("login.html", error=f'<p class="error">{esc(T["locked_out"])}</p>', next=esc(nxt)), 429)
+        if AUTH != "password":
+            return self.redirect("/login")
         if password_ok(form.get("password", [""])[0]):
             log(f"signed in from {ip}")
-            return self.redirect(nxt, {"Set-Cookie": self.cookie(make_session(), SESSION_DAYS * 86400)})
+            return self.redirect(nxt, {"Set-Cookie": self.cookie(make_session({"n": "", "r": True}), SESSION_SECONDS)})
         failed(ip)
         log(f"wrong password from {ip}")
         time.sleep(0.5)
         return self.ours(page("login.html", error=f'<p class="error">{esc(T["wrong_password"])}</p>', next=esc(nxt)), 401)
+
+    def oidc_start(self, nxt):
+        if not nxt.startswith("/") or nxt.startswith("//"):
+            nxt = "/"
+        try:
+            doc = oidc_config()
+        except (OSError, ValueError) as e:
+            log(f"sign-in: the provider cannot be reached: {e}")
+            return self.ours(page("message.html", title=esc(T["sign_in_failed"]), text=esc(T["sign_in_failed_text"])), 502)
+        state, nonce, verifier = (secrets.token_urlsafe(24) for _ in range(3))
+        flow = sign("flow", {"s": state, "n": nonce, "v": verifier, "x": nxt}, 600)
+        query = urllib.parse.urlencode({
+            "response_type": "code", "client_id": OIDC_CLIENT_ID, "redirect_uri": PUBLIC_URL + "/auth/callback",
+            "scope": OIDC_SCOPES, "state": state, "nonce": nonce, "code_challenge_method": "S256",
+            "code_challenge": b64(hashlib.sha256(verifier.encode()).digest())})
+        sep = "&" if "?" in doc["authorization_endpoint"] else "?"
+        return self.redirect(doc["authorization_endpoint"] + sep + query,
+                             {"Set-Cookie": self.cookie(flow, 600, FLOW_COOKIE, "/auth/")})
+
+    def oidc_callback(self, q):
+        flow = unsign("flow", self.read_cookie(FLOW_COOKIE))
+        done = self.cookie("", 0, FLOW_COOKIE, "/auth/")
+        failed_page = lambda code: self.send(code, page("message.html", title=esc(T["sign_in_failed"]),
+                                                         text=esc(T["sign_in_failed_text"])),
+                                             headers={"Content-Security-Policy": PAGE_CSP, "Cache-Control": "no-store",
+                                                      "Set-Cookie": done})
+        if not flow or not hmac.compare_digest(q.get("state", [""])[0], flow["s"]):
+            log(f"sign-in from {self.ip()}: no or wrong state (expired, or not started here)")
+            return failed_page(400)
+        if "error" in q or "code" not in q:
+            log(f"sign-in from {self.ip()}: the provider answered {q.get('error', ['no code'])[0]}")
+            return failed_page(403)
+        try:
+            c = oidc_claims(q["code"][0], flow)
+        except (OSError, ValueError, KeyError) as e:
+            log(f"sign-in from {self.ip()}: {e}")
+            return failed_page(403)
+        groups = c.get("groups") if isinstance(c.get("groups"), list) else []
+        name = " ".join(str(c.get("name") or c.get("preferred_username") or c.get("email") or c["sub"]).split())[:80]
+        if OIDC_REQUIRED_GROUP and OIDC_REQUIRED_GROUP not in groups:
+            log(f"sign-in: {name} is not in {OIDC_REQUIRED_GROUP}")
+            return self.send(403, page("message.html", title=esc(T["no_access"]), text=esc(T["no_access_text"])),
+                             headers={"Content-Security-Policy": PAGE_CSP, "Cache-Control": "no-store", "Set-Cookie": done})
+        viewer = {"n": name, "e": str(c.get("email") or "")[:120], "r": bool(LEVELS and RESTRICTED_GROUP in groups)}
+        log(f"{name} signed in from {self.ip()}{f' ({RESTRICTED_LABEL})' if viewer['r'] else ''}")
+        return self.redirect(flow.get("x") or "/", {"Set-Cookie": [done, self.cookie(make_session(viewer), SESSION_SECONDS)]})
 
     def mcp(self):
         who = agent(self.headers.get("Authorization", ""))
@@ -1369,8 +1640,23 @@ def banner(title, tagline, rows):
 
 
 def main():
-    if len(PASSWORD) < 20:
-        log("REPORTS_PASSWORD must be at least 20 characters. Refusing to start.")
+    problems = []
+    if AUTH == "password" and len(PASSWORD) < 20:
+        problems.append("REPORTS_PASSWORD must be at least 20 characters")
+    if AUTH == "oidc":
+        problems += [f"{n} must be set" for n, v in (("OIDC_ISSUER", OIDC_ISSUER), ("OIDC_CLIENT_ID", OIDC_CLIENT_ID),
+                                                      ("OIDC_CLIENT_SECRET", OIDC_CLIENT_SECRET), ("PUBLIC_URL", PUBLIC_URL)) if not v]
+        local = re.match(r"^http://(127\.0\.0\.1|localhost)(:\d+)?/", OIDC_ISSUER + "/")
+        if OIDC_ISSUER and not OIDC_ISSUER.startswith("https://") and not local:
+            problems.append("OIDC_ISSUER must be https://")
+    if AUTH not in ("password", "oidc"):
+        problems.append("AUTH must be password or oidc")
+    if AGENT_OWNERS and not (AUTHENTIK_URL and AUTHENTIK_TOKEN):
+        problems.append("AGENT_OWNERS needs AUTHENTIK_URL and AUTHENTIK_TOKEN")
+    if problems:
+        for p in problems:
+            log(p)
+        log("Refusing to start.")
         sys.exit(1)
     if not KEYS:
         log("MCP_KEYS has no name:key pair with a key of 32+ characters: agents cannot publish.")
@@ -1379,6 +1665,11 @@ def main():
     banner(f"AgentReports {VERSION}", "Reports agents publish over MCP, for people to read", [
         ("site", f"{TITLE} on :{port}, {PUBLIC_URL or '(PUBLIC_URL not set)'}, {LANG}"),
         ("mcp", f"POST :{port}/mcp, {len(TOOLS)} tools"),
+        ("sign-in", f"single sign-on, {OIDC_ISSUER}" + (f", group {OIDC_REQUIRED_GROUP}" if OIDC_REQUIRED_GROUP else "")
+         if AUTH == "oidc" else "password"),
+        ("levels", f"{RESTRICTED_LABEL}: group {RESTRICTED_GROUP}, agents {', '.join(sorted(RESTRICTED_KEYS)) or '-'}"
+                   + (f", owners {', '.join(f'{a}={o}' for a, o in sorted(AGENT_OWNERS.items()))}" if AGENT_OWNERS else "")
+         if LEVELS else "one"),
         ("agents", f"{len(KEYS)} key(s): {', '.join(sorted(KEYS.values())) or '-'}"),
         ("reports", f"{len(reports)} ({sum(1 for m in reports if m.get('archived'))} archived) in {DATA}"),
         ("files", f"{FILES_DIR} at {FILES_ROUTE}" if FILES_DIR else "off"),

@@ -4,7 +4,19 @@ services:
     build: .
     restart: unless-stopped
     environment:
-      REPORTS_PASSWORD: ${REPORTS_PASSWORD:?set a password of 20+ characters}
+      AUTH: ${AUTH:-password}
+      REPORTS_PASSWORD: ${REPORTS_PASSWORD:-}          # AUTH=password: 20+ characters (it will not start without)
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_REQUIRED_GROUP: ${OIDC_REQUIRED_GROUP:-}
+      SESSION_HOURS: ${SESSION_HOURS:-}
+      RESTRICTED_GROUP: ${RESTRICTED_GROUP:-}
+      RESTRICTED_LABEL: ${RESTRICTED_LABEL:-}
+      RESTRICTED_KEYS: ${RESTRICTED_KEYS:-}
+      AGENT_OWNERS: ${AGENT_OWNERS:-}
+      AUTHENTIK_URL: ${AUTHENTIK_URL:-}
+      AUTHENTIK_TOKEN: ${AUTHENTIK_TOKEN:-}
       MCP_KEYS: ${MCP_KEYS:?name:key pairs, one per agent}
       SITE_TITLE: ${SITE_TITLE:-Reports}
       SITE_SUBTITLE: ${SITE_SUBTITLE:-}
@@ -16,13 +28,15 @@ services:
       AGENT_BRANDING: ${AGENT_BRANDING:-on}
       # FILES_DIR: /files        # serve a read-only folder to signed-in readers
       # FILES_ROUTE: /files
-      # BRAND_DIR: /brand        # your logo, icon and colour (see README)
+      BRAND_DIR: ${BRAND_DIR:-}   # /brand with BRAND_PATH below: your logo, icon and colours (see README)
     volumes:
       - reports-data:/data
       # - ./files:/files:ro
-      # - ./brand:/brand:ro
+      - ${BRAND_PATH:-./brand}:/brand:ro   # used when BRAND_DIR=/brand
     ports:
-      - "8000:8000"
+      # Behind a tunnel or proxy that reaches the container directly, bind to loopback or a free
+      # port: HOST_PORT=127.0.0.1:18000
+      - "${HOST_PORT:-8000}:8000"
 
 volumes:
   reports-data:

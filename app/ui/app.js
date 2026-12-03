@@ -192,11 +192,12 @@
   const card = (r, ws, i) => {
     const badge = r.archived ? `<span class="badge muted">${esc(W.archived)}</span>`
       : fresh(r.created) ? `<span class="badge">${esc(W.new)}</span>`
-      : fresh(r.updated) && r.version > 1 ? `<span class="badge">${esc(W.updated)}</span>` : "";
+      : fresh(r.updated) && r.version > 1 ? `<span class="badge">${esc(W.updated)}</span>` : ""
+    const level = r.restricted ? `<span class="badge restricted">${esc(W.restricted)}</span>` : "";
     return `<article class="card${r.archived ? " archived" : ""}" data-h="${hue(catName(r))}" data-delay="${Math.min(i, 12) * 25}" data-slug="${esc(r.slug)}">
       <a class="card-link" href="/r/${esc(r.slug)}" data-open="${esc(r.slug)}" aria-label="${esc(W.open)}: ${esc(r.title)}"></a>
       <div class="card-top">
-        <span class="pill" data-h="${hue(catName(r))}">${mark(catName(r), ws)}</span>${badge}
+        <span class="pill" data-h="${hue(catName(r))}">${mark(catName(r), ws)}</span>${level}${badge}
         <button class="more" type="button" aria-label="${esc(W.menu)}" aria-haspopup="menu" aria-expanded="false">
           <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
         </button>
@@ -214,11 +215,12 @@
   const row = (r, ws, i) => {
     const badge = r.archived ? `<span class="badge muted">${esc(W.archived)}</span>`
       : fresh(r.created) ? `<span class="badge">${esc(W.new)}</span>`
-      : fresh(r.updated) && r.version > 1 ? `<span class="badge">${esc(W.updated)}</span>` : "";
+      : fresh(r.updated) && r.version > 1 ? `<span class="badge">${esc(W.updated)}</span>` : ""
+    const level = r.restricted ? `<span class="badge restricted">${esc(W.restricted)}</span>` : "";
     return `<article class="row card-like${r.archived ? " archived" : ""}" data-h="${hue(catName(r))}" data-delay="${Math.min(i, 16) * 15}" data-slug="${esc(r.slug)}">
       <a class="card-link" href="/r/${esc(r.slug)}" data-open="${esc(r.slug)}" aria-label="${esc(W.open)}: ${esc(r.title)}"></a>
       <div class="row-main">
-        <div class="row-title"><span class="pill" data-h="${hue(catName(r))}">${mark(catName(r), ws)}</span><h3>${mark(r.title, ws)}</h3>${badge}</div>
+        <div class="row-title"><span class="pill" data-h="${hue(catName(r))}">${mark(catName(r), ws)}</span><h3>${mark(r.title, ws)}</h3>${level}${badge}</div>
         <p class="desc">${mark(r.description || "", ws)}</p>
       </div>
       <div class="row-meta"><time datetime="${esc(r.updated)}" title="${esc(r.updated ? dtf.format(new Date(r.updated)) : "")}">${esc(ago(r.updated))}</time>${r.updated_by_text ? `<span class="who" title="${esc(r.updated_by)}">${esc(r.updated_by_text)}</span>` : ""}</div>

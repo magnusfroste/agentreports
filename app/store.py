@@ -22,7 +22,7 @@ SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
 RESERVED = {"index", "api", "mcp", "login", "logout", "health", "r", "static", "files",
             "favicon", "apple-touch-icon", "robots", "assets"}
 FORMATS = {"html": ".html", "markdown": ".md"}
-DETAILS = ("title", "description", "category", "tags")
+DETAILS = ("title", "description", "category", "tags", "restricted")
 # What a person can set in the browser; once set there, an agent's new version keeps it (see locked in meta.json).
 LOCKABLE = ("title", "description", "category")
 ATTACHMENT = re.compile(r"^[a-z0-9][a-z0-9._-]{0,60}\.(csv|json)$")
@@ -43,8 +43,12 @@ def slugify(text):
     return re.sub(r"[^a-z0-9]+", "-", s).strip("-")[:80].strip("-") or "report"
 
 
-def clean_details(title=None, description=None, category=None, tags=None):
+def clean_details(title=None, description=None, category=None, tags=None, restricted=None):
     out = {}
+    if restricted is not None:
+        if not isinstance(restricted, bool):
+            raise ValueError("restricted must be true or false")
+        out["restricted"] = restricted
     if title is not None:
         title = " ".join(str(title).split())[:200]
         if not title:
@@ -236,7 +240,7 @@ class Store:
         so an agent cannot change it back; an agent changing a locked field gets a ValueError."""
         details = clean_details(**{k: v for k, v in details.items() if k in DETAILS})
         if not details:
-            raise ValueError("nothing to change: give title, description, category or tags")
+            raise ValueError("nothing to change: give title, description, category, tags or restricted")
         with self.lock:
             meta = self.get(slug)
             if not meta:
