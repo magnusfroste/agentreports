@@ -17,7 +17,8 @@ services:
       AGENT_OWNERS: ${AGENT_OWNERS:-}
       AUTHENTIK_URL: ${AUTHENTIK_URL:-}
       AUTHENTIK_TOKEN: ${AUTHENTIK_TOKEN:-}
-      MCP_KEYS: ${MCP_KEYS:?name:key pairs, one per agent}
+      AGENTS_PATH: ${AGENTS_PATH:-agents}
+      MCP_KEYS: ${MCP_KEYS:-}                      # only for agents that are not in the register
       SITE_TITLE: ${SITE_TITLE:-Reports}
       SITE_SUBTITLE: ${SITE_SUBTITLE:-}
       REPORTS_LANG: ${REPORTS_LANG:-en}

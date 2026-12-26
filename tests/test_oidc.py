@@ -19,13 +19,30 @@ from test_server import APP, NoRedirect, free_port
 
 SECRET = "s" * 40
 CLIENT = "reports"
-BOSS_KEY, STAFF_KEY, SITE_KEY, PLAIN_KEY, GONE_KEY = ("b" * 40, "t" * 40, "w" * 40, "p" * 40, "g" * 40)
+BOSS_KEY, STAFF_KEY, SITE_KEY, PLAIN_KEY, GONE_KEY, MOVED_KEY = (
+    "b" * 40, "t" * 40, "w" * 40, "p" * 40, "g" * 40, "m" * 40)
 PEOPLE = {  # username -> (name, active, groups)
     "ana": ("Ana Lind", True, ["reports", "reports-mgmt"]),
     "bo": ("Bo Ek", True, ["reports"]),
     "cy": ("Cy Holm", True, []),
     "di": ("Di Berg", False, ["reports", "reports-mgmt"]),
 }
+
+
+REG_KEYS = {n: (n + "_") * 12 for n in ("ana2", "bo2", "cy2", "solo", "solomgmt", "off", "moved", "docs")}
+REGISTER = {  # username -> (key, owner, active, groups, service)
+    "r_ana": ("ana2", "ana", True, [], "reports"), "r_bo": ("bo2", "bo", True, [], "reports"),
+    "r_cy": ("cy2", "cy", True, [], "reports"), "r_solo": ("solo", "", True, [], "reports"),
+    "r_solomgmt": ("solomgmt", "", True, ["reports-mgmt"], "reports"), "r_off": ("off", "ana", False, [], "reports"),
+    "moved": ("moved", "bo", True, [], "reports"), "r_docs": ("docs", "ana", True, [], "documents"),
+}
+
+
+def register_accounts():
+    return [{"username": n, "name": "Agent " + n, "type": "service_account", "path": "agents", "is_active": active,
+             "groups_obj": [{"name": g} for g in groups], "attributes": {"agent": {"owner": owner, "keys": {
+                 service: [hashlib.sha256(REG_KEYS[key].encode()).hexdigest()]}}}}
+            for n, (key, owner, active, groups, service) in REGISTER.items()]
 
 
 def b64(data):
@@ -36,6 +53,7 @@ class IdP(http.server.BaseHTTPRequestHandler):
     """Issuer, token endpoint and /api/v3/core/users/. Codes are made by the test (give_code)."""
     codes = {}
     issuer = ""
+    down = False
 
     def log_message(self, *a):
         pass
@@ -54,9 +72,11 @@ class IdP(http.server.BaseHTTPRequestHandler):
             return self.reply(200, {"issuer": self.issuer, "authorization_endpoint": self.issuer + "/authorize",
                                     "token_endpoint": self.issuer + "/token"})
         if path == "/api/v3/core/users/":
-            if self.headers.get("Authorization") != "Bearer ak-token":
-                return self.reply(403, {})
+            if self.headers.get("Authorization") != "Bearer ak-token" or IdP.down:
+                return self.reply(503 if IdP.down else 403, {})
             q = urllib.parse.parse_qs(query)
+            if q.get("type") == ["service_account"]:
+                return self.reply(200, {"results": register_accounts(), "pagination": {"next": 0}})
             hit = PEOPLE.get(q.get("username", [""])[0])
             return self.reply(200, {"results": [] if not hit else [
                 {"name": hit[0], "is_active": hit[1], "groups_obj": [{"name": g} for g in hit[2]]}]})
@@ -87,8 +107,8 @@ class SingleSignOn(unittest.TestCase):
                "PUBLIC_URL": cls.base, "AUTH": "oidc", "OIDC_ISSUER": IdP.issuer, "OIDC_CLIENT_ID": CLIENT,
                "OIDC_CLIENT_SECRET": SECRET, "OIDC_REQUIRED_GROUP": "reports", "RESTRICTED_GROUP": "reports-mgmt",
                "RESTRICTED_LABEL": "Management",
-               "MCP_KEYS": f"boss:{BOSS_KEY},staff:{STAFF_KEY},site:{SITE_KEY},plain:{PLAIN_KEY},gone:{GONE_KEY}",
-               "RESTRICTED_KEYS": "site", "AGENT_OWNERS": "boss=ana,staff=bo,gone=di",
+               "MCP_KEYS": f"boss:{BOSS_KEY},staff:{STAFF_KEY},site:{SITE_KEY},plain:{PLAIN_KEY},gone:{GONE_KEY},moved:{MOVED_KEY}",
+               "RESTRICTED_KEYS": "site,moved", "AGENT_OWNERS": "boss=ana,staff=bo,gone=di",
                "AUTHENTIK_URL": IdP.issuer, "AUTHENTIK_TOKEN": "ak-token", "AUTHENTIK_CACHE_SECONDS": "0",
                "PYTHONDONTWRITEBYTECODE": "1", "UPDATE_CHECK": "off", "REPORTS_PASSWORD": ""}
         cls.proc = subprocess.Popen([sys.executable, "server.py"], cwd=APP, env=env,
@@ -335,6 +355,45 @@ class SingleSignOn(unittest.TestCase):
         code, _, page = self.req("/login?out=1")
         self.assertEqual(code, 200)
         self.assertIn(b"Signed out", page)
+
+    # --- the agent register ---
+
+    def mcp_status(self, key):
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
+        return self.req("/mcp", body, headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})[0]
+
+    def sees_secret(self, key):
+        return "reg-secret" in json.dumps(self.tool(key, "list_reports"))
+
+    def test_register(self):
+        made = self.tool(BOSS_KEY, "publish_report", slug="reg-secret", title="Secret", content="<p>x</p>", restricted=True)
+        self.assertFalse(made.get("isError"), made)
+        for key, level in (("ana2", True), ("bo2", False), ("solo", False), ("solomgmt", True), ("moved", False)):
+            with self.subTest(key):
+                self.assertEqual(self.sees_secret(REG_KEYS[key]), level)
+        for key in (REG_KEYS["off"], REG_KEYS["docs"], MOVED_KEY, "n" * 40):   # off, another service, replaced, unknown
+            self.assertEqual(self.mcp_status(key), 401)
+        self.assertTrue(self.sees_secret(SITE_KEY))   # not in the register: as before
+        refused = self.tool(REG_KEYS["cy2"], "list_reports")   # the owner has no Reports
+        self.assertTrue(refused.get("isError"))
+        self.assertIn("no access", refused["content"][0]["text"])
+        by = self.tool(REG_KEYS["bo2"], "publish_report", slug="reg-bo", title="Bo", content="<p>x</p>")
+        self.assertFalse(by.get("isError"), by)
+        self.assertIn("Bo Ek", json.dumps(self.tool(REG_KEYS["bo2"], "list_reports"), ensure_ascii=False))
+
+    def test_register_when_authentik_is_down(self):
+        self.assertEqual(self.mcp_status(REG_KEYS["ana2"]), 200)
+        IdP.down = True
+        try:
+            for key in ("ana2", "solomgmt"):
+                refused = self.tool(REG_KEYS[key], "list_reports")
+                self.assertTrue(refused.get("isError"))
+                self.assertIn("cannot be checked", refused["content"][0]["text"])
+            self.assertEqual(self.mcp_status("n" * 40), 503)
+            self.assertFalse(self.tool(SITE_KEY, "list_reports").get("isError"))
+        finally:
+            IdP.down = False
+        self.assertFalse(self.tool(REG_KEYS["ana2"], "list_reports").get("isError"))
 
 
 if __name__ == "__main__":

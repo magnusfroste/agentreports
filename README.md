@@ -103,6 +103,18 @@ AUTHENTIK_TOKEN=…                              # may view users and groups
 
 If the owner is deactivated or leaves `OIDC_REQUIRED_GROUP`, the agent can do nothing; when Authentik cannot be asked, it is refused rather than guessed. Its reports are marked as asked for by the owner unless it says otherwise.
 
+### The agent register
+
+With `AUTHENTIK_URL` and `AUTHENTIK_TOKEN` set, agents can live in Authentik instead of in the environment. An agent is a service account under the path `agents` (`AGENTS_PATH`), with these attributes:
+
+```json
+{"agent": {"owner": "<the owner's uuid or username, or empty>", "keys": {"reports": ["<sha256 of the key, hex>"]}}}
+```
+
+With an owner it gets the owner's level, as above. Without one it can publish, and has the restricted level when its own account is in `RESTRICTED_GROUP`. The account's username is who published; its name is what people see. Deactivate the account or replace the fingerprint, and the key stops working within a minute, without a restart. Only fingerprints are stored, never keys.
+
+An agent in the register is ruled by it alone: `MCP_KEYS`, `AGENT_NAMES`, `AGENT_OWNERS` and `RESTRICTED_KEYS` are ignored for that name and stay valid for the others, so agents can be moved one at a time. Use the same name as before and its reports keep their author. Then remove its lines from the environment: a line left there works again if the account is ever deleted.
+
 ## Tools
 
 | Tool | What it does |
@@ -126,6 +138,7 @@ Reports link to each other with relative links (`other-report.html`), so a set o
 | `REPORTS_PASSWORD` | With `AUTH=password`: required, 20+ characters. Ten wrong attempts lock an address out for 15 minutes. |
 | `OIDC_*`, `SESSION_HOURS` | With `AUTH=oidc`, see above. |
 | `RESTRICTED_GROUP`, `RESTRICTED_LABEL`, `RESTRICTED_KEYS`, `AGENT_OWNERS`, `AUTHENTIK_URL`, `AUTHENTIK_TOKEN` | Optional, see [Two levels](#two-levels). |
+| `AGENTS_PATH` | Default `agents`, see [The agent register](#the-agent-register). |
 | `MCP_KEYS` | `name:key,name:key`, keys 32+ characters (`openssl rand -hex 32`). The name is who published, on every version. |
 | `AGENT_NAMES` | Optional names to show instead: `ana=Ana Lind,server=Hermes`. Give a person's new laptop a new key with the same shown name; revoke the old key. |
 | `SITE_TITLE`, `SITE_SUBTITLE` | Heading of the start page. |

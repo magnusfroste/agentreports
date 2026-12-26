@@ -44,6 +44,11 @@ the groups claim) and by the agents allowed to; for everyone else they do not ex
   AGENT_OWNERS          name=owner pairs: an agent that works for one person gets that person's level,
                         and may publish only while the person may sign in; needs AUTHENTIK_URL and
                         AUTHENTIK_TOKEN (view users and groups) to look the owner up, at most a minute old
+  AGENTS_PATH           default agents. With AUTHENTIK_URL and AUTHENTIK_TOKEN, agents come from a register in
+                        Authentik (see register.py): one service account per agent under this path, with its
+                        owner and the fingerprint of its key. MCP_KEYS, AGENT_NAMES, AGENT_OWNERS and
+                        RESTRICTED_KEYS are then only for agents that are not in the register. An agent without
+                        an owner has the restricted level when its own account is in RESTRICTED_GROUP.
   With AUTH=oidc, AUTHENTIK_URL and AUTHENTIK_TOKEN also make people follow Authentik: someone switched off
   or taken out of the group is out within a minute, and a new level applies without signing in again.
   People with the restricted level can mark a report restricted, or not, in its details view; agents
@@ -74,6 +79,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import brandstore
 import checks
 import mdreport
+from register import Register, Unavailable
 from store import FORMATS, LOCKABLE, RESERVED, SLUG, Conflict, Store, slugify
 
 TEXT_FIELDS = ("title", "description", "category")  # what the details form in the browser edits
@@ -349,10 +355,29 @@ def person_state(ident):
     return state
 
 
-def owner_state(who):
-    """person_state for the owner of an agent in AGENT_OWNERS. Raises ValueError when Authentik cannot be
-    asked: the caller refuses then."""
-    owner = AGENT_OWNERS[who]
+def register_entry(who):
+    """The agent in the register, or None when it is not there. Raises ValueError when it is switched off or
+    Authentik cannot be asked: the caller refuses then."""
+    if not REG.knows(who):
+        return None
+    try:
+        entry = REG.require(who)
+    except Unavailable as e:
+        raise ValueError(str(e))
+    if not entry:
+        raise ValueError("This agent is switched off.")
+    return entry
+
+
+def owner_of(who):
+    """The person an agent works for (username or uuid), or None."""
+    entry = register_entry(who)
+    return (entry["owner"] or None) if entry else AGENT_OWNERS.get(who)
+
+
+def owner_state(who, owner):
+    """person_state for the owner of an agent. Raises ValueError when Authentik cannot be asked: the caller
+    refuses then."""
     try:
         return person_state(owner)
     except (OSError, ValueError) as e:
@@ -380,9 +405,13 @@ def live_viewer(viewer):
 
 
 def agent_level(who):
-    if not LEVELS or who in RESTRICTED_KEYS:
+    entry = register_entry(who)
+    if not LEVELS or (not entry and who in RESTRICTED_KEYS):
         return True
-    return owner_state(who)["r"] if who in AGENT_OWNERS else False
+    owner = owner_of(who)
+    if owner:
+        return owner_state(who, owner)["r"]
+    return bool(entry) and RESTRICTED_GROUP in entry["groups"]
 
 
 def password_ok(given):
@@ -427,10 +456,12 @@ def load_names():
 
 
 NAMES = load_names()
+REG = Register(AUTHENTIK_URL, AUTHENTIK_TOKEN, os.environ.get("AGENTS_PATH", "agents"), "reports", f"agentreports/{VERSION}",
+               log, seconds=AUTHENTIK_CACHE_SECONDS)
 
 
 def shown(name):
-    return NAMES.get(name, name) if name else ""
+    return (REG.shown(name) or NAMES.get(name, name)) if name else ""
 
 
 def who_text(by, requested_by=None):
@@ -440,11 +471,18 @@ def who_text(by, requested_by=None):
 
 
 def agent(header):
+    """The agent this key belongs to, or None. Raises Unavailable when only Authentik could have said."""
     token = header[7:].strip() if header.lower().startswith("bearer ") else ""
-    found = None
+    found = REG.find(token) if token else None
+    if found:
+        return found
     for key, name in KEYS.items():
         if token and hmac.compare_digest(token, key):
             found = name
+    if found and REG.knows(found):
+        return None   # the register rules it: the key was replaced there, or the agent is switched off
+    if token and not found and REG.failed:
+        raise Unavailable("Your key cannot be checked right now. Try again in a minute.")
     return found
 
 
@@ -915,8 +953,9 @@ def rpc(msg, who):
         args = params.get("arguments") or {}
         try:
             ctx = {"who": who, "level": agent_level(who)}
-            if who in AGENT_OWNERS:
-                owner = owner_state(who)
+            works_for = owner_of(who)
+            if works_for:
+                owner = owner_state(who, works_for)
                 if not owner["ok"]:
                     raise ValueError("The person this agent works for has no access to the reports any more.")
                 if params.get("name") == "publish_report" and not args.get("requested_by"):
@@ -1673,7 +1712,10 @@ class Handler(BaseHTTPRequestHandler):
         return self.redirect(flow.get("x") or "/", {"Set-Cookie": [done, self.cookie(make_session(viewer), SESSION_SECONDS)]})
 
     def mcp(self):
-        who = agent(self.headers.get("Authorization", ""))
+        try:
+            who = agent(self.headers.get("Authorization", ""))
+        except Unavailable as e:
+            return self.json(503, {"error": str(e)}, {"Retry-After": "30"})
         if not who:
             return self.json(401, {"error": "Missing or wrong key. Send Authorization: Bearer <key>."},
                              {"WWW-Authenticate": "Bearer"})
@@ -1714,8 +1756,11 @@ def main():
             log(p)
         log("Refusing to start.")
         sys.exit(1)
-    if not KEYS:
-        log("MCP_KEYS has no name:key pair with a key of 32+ characters: agents cannot publish.")
+    REG.refresh()
+    registered = [a["name"] + ("" if a["active"] else " (off)") for a in REG.agents() if a["has_key"]]
+    in_env = sorted(n for n in set(KEYS.values()) if not REG.knows(n))
+    if not in_env and not registered:
+        log("no agent has a key, neither in the register nor in MCP_KEYS: agents cannot publish.")
     port = int(os.environ.get("PORT", "8000"))
     reports = store.all()
     banner(f"AgentReports {VERSION}", "Reports agents publish over MCP, for people to read", [
@@ -1727,7 +1772,8 @@ def main():
                    + (f", owners {', '.join(f'{a}={o}' for a, o in sorted(AGENT_OWNERS.items()))}" if AGENT_OWNERS else "")
                    + (f", people follow Authentik ({AUTHENTIK_CACHE_SECONDS:g} s)" if follows_authentik() else "")
          if LEVELS else "one"),
-        ("agents", f"{len(KEYS)} key(s): {', '.join(sorted(KEYS.values())) or '-'}"),
+        ("agents", f"{len(in_env)} in MCP_KEYS: {', '.join(in_env) or '-'}"
+                   + (f"; {len(registered)} in the register: {', '.join(registered) or '-'}" if REG.on else "")),
         ("reports", f"{len(reports)} ({sum(1 for m in reports if m.get('archived'))} archived) in {DATA}"),
         ("files", f"{FILES_DIR} at {FILES_ROUTE}" if FILES_DIR else "off"),
         ("brand", (', '.join(sorted(n for n in BRANDING['files'] if n not in DEFAULT_ICONS
